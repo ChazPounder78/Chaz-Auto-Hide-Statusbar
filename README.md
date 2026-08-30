@@ -5,7 +5,7 @@ toggles auto-hide on/off and opens a settings menu with edge sensitivity,
 hide-delay and show-delay sliders, plus an optional animated hide/show.
 
 Runs as a lightweight Python daemon (systemd user unit, near-zero idle CPU) plus
-a bar widget. The UI follows the system locale (Swedish / English). MIT licensed.
+a bar widget with an English UI. MIT licensed.
 
 ## Features
 
@@ -14,7 +14,7 @@ a bar widget. The UI follows the system locale (Swedish / English). MIT licensed
 - Settings menu: on/off, show distance, hide delay, show delay
 - Optional animated hide/show (slide / slide+fade / fade) with adjustable duration
 - Menu auto-closes after 1 minute without interaction (never blocks the idle screensaver)
-- Swedish/English UI following the system locale
+- English UI
 - Tiny footprint: one Python process (stdlib only), state files under `~/.local/state/omarchy`
 
 ## Requirements
@@ -109,7 +109,7 @@ If the bar animation patch was applied, restore `Bar.qml` first:
 manifest.json        Omarchy plugin manifest (schema version 1, bar-widget kind)
 BarWidget.qml        Bar icon widget (toggle, menu, daemon handoff)
 Panel.qml            Settings menu (quickshell KeyboardPanel)
-lang.js              sv/en UI dictionary
+lang.js              UI strings (English)
 bin/                 Daemon (python) + ctl (bash) — self-contained, sibling-aware
 scripts/             Optional bar-animation patch
 preview.png          Menu screenshot
@@ -125,6 +125,7 @@ omarchy plugin validate ~/Chaz-Auto-Hide-Statusbar
 
 ## Changelog
 
+- **v0.1.1** — English-only UI (removed the localised/Swedish strings).
 - **v0.1.0** — Marketplace-ready release: flat repo layout (manifest at root),
   self-locating daemon/ctl (works from the plugin dir or `~/.local/bin`),
   daemon auto-start on load, author/description updates, rewritten README.
