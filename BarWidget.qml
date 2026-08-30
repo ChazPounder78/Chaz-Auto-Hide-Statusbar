@@ -9,7 +9,6 @@ BarWidget {
   id: root
   moduleName: "chaz.bar-autohide"
 
-  readonly property string ctlPathDefault: (Quickshell.env("HOME") || "/home/chaz") + "/.local/bin/omarchy-bar-autohide-ctl"
   property string ctlPath: ""
   readonly property bool ctlResolved: ctlPath !== ""
   readonly property var strings: L10n.pick(Quickshell.env("LANG"))
