@@ -1,0 +1,189 @@
+#!/usr/bin/env bash
+# Control the Omarchy bar auto-hide daemon.
+#
+#   on     enable:  mark enabled + start daemon (systemd user transient unit)
+#   off    disable: stop daemon, clear flag, show the bar again
+#   ensure want the daemon running iff the enable flag exists (login helper)
+#   status print "on" / "off" / "starting"
+#   toggle flip current state
+#   hold on|off set/clear the "sticky hold" flag (widget-side; daemon pauses
+#         the hide timer while the flag exists)
+#
+# State lives in ~/.local/state/omarchy/toggles/bar-autohide (flag present =
+# enabled), in the same style as every other `omarchy toggle` feature.
+
+export PATH="/usr/share/omarchy/bin:$HOME/.local/bin:$PATH"
+set -u
+
+FLAG="$HOME/.local/state/omarchy/toggles/bar-autohide"
+HOLD_FLAG="$HOME/.local/state/omarchy/toggles/bar-autohide-hold"
+UNIT="omarchy-bar-autohide"
+# Prefer a sibling daemon (marketplace installs ship ctl + daemon together in
+# the plugin dir); fall back to ~/.local/bin for install.sh-style layouts.
+if [ -x "$(dirname "$0")/omarchy-bar-autohide" ]; then
+  DAEMON="$(cd "$(dirname "$0")" && pwd)/omarchy-bar-autohide"
+else
+  DAEMON="$HOME/.local/bin/omarchy-bar-autohide"
+fi
+CONF="$HOME/.config/omarchy/bar-autohide.conf"
+
+unit_active() { systemctl --user is-active --quiet "$UNIT" 2>/dev/null; }
+
+start_unit() {
+  if unit_active; then return 0; fi
+  systemd-run --user --unit="$UNIT" --collect \
+    --property=Restart=on-failure -- "$DAEMON" >/dev/null 2>&1 &
+}
+
+stop_unit() { systemctl --user stop "$UNIT" >/dev/null 2>&1; }
+
+case "${1:-}" in
+  on)
+    mkdir -p "$(dirname "$FLAG")"
+    touch "$FLAG"
+    start_unit
+    ;;
+  off)
+    stop_unit
+    rm -f "$FLAG" "$HOLD_FLAG"
+    omarchy toggle bar off
+    ;;
+  ensure)
+    if [ -f "$FLAG" ] && ! unit_active; then start_unit; fi
+    ;;
+  status)
+    if [ -f "$FLAG" ]; then
+      if unit_active; then echo on; else echo starting; fi
+    else
+      echo off
+    fi
+    ;;
+  toggle)
+    if [ -f "$FLAG" ]; then "$0" off; else "$0" on; fi
+    ;;
+  hold)
+    case "${2:-}" in
+      on)
+        mkdir -p "$(dirname "$HOLD_FLAG")"
+        touch "$HOLD_FLAG"
+        ;;
+      off)
+        rm -f "$HOLD_FLAG"
+        ;;
+      *)
+        echo "usage: $0 hold {on|off}" >&2
+        exit 1
+        ;;
+    esac
+    ;;
+  config)
+    sub="${2:-}"
+    if [ "$sub" = "get" ]; then
+      python3 - "$CONF" <<'PY'
+import json, pathlib, sys
+conf = pathlib.Path(sys.argv[1])
+cfg = {}
+if conf.exists():
+    try:
+        cfg = json.loads(conf.read_text())
+    except (OSError, ValueError):
+        cfg = {}
+print(json.dumps({"strip": cfg.get("strip", 2),
+                      "grace": cfg.get("grace", 400),
+                      "showdelay": cfg.get("showdelay", 0),
+                      "anim": {
+                          "enabled": bool(cfg.get("anim", {}).get("enabled", False)),
+                          "style": cfg.get("anim", {}).get("style", 0),
+                          "ms": cfg.get("anim", {}).get("ms", 220)
+                      }}))
+PY
+    elif [ "$sub" = "set" ]; then
+      if [ $# -lt 3 ]; then
+        echo "usage: $0 config set strip=N grace=M showdelay=0-1000 [anim.on=0|1 anim.style=0|1|2 anim.ms=0-500]" >&2
+        exit 1
+      fi
+      python3 - "$CONF" "${@:3}" <<'PY'
+import json, pathlib, sys
+conf = pathlib.Path(sys.argv[1])
+pairs = sys.argv[2:]
+cfg = {}
+if conf.exists():
+    try:
+        cfg = json.loads(conf.read_text())
+    except (OSError, ValueError):
+        cfg = {}
+anim_keys = {"anim.on": "enabled", "anim.style": "style", "anim.ms": "ms"}
+for p in pairs:
+    k, _, v = p.partition("=")
+    if k in anim_keys:
+        if not isinstance(cfg.get("anim"), dict):
+            cfg["anim"] = {}
+        ak = anim_keys[k]
+        if k == "anim.on":
+            if v in ("1", "true", "on", "yes"):
+                cfg["anim"][ak] = True
+            elif v in ("0", "false", "off", "no"):
+                cfg["anim"][ak] = False
+            else:
+                sys.stderr.write("config set: anim.on must be 0 or 1\n")
+                sys.exit(2)
+        else:
+            try:
+                cfg["anim"][ak] = int(v)
+            except ValueError:
+                sys.stderr.write("config set: %s=%s is not an integer\n" % (k, v))
+                sys.exit(2)
+        continue
+    if k not in ("strip", "grace", "showdelay"):
+        sys.stderr.write("config set: unknown key %r (use strip=… grace=… showdelay=… anim.on=… anim.style=… anim.ms=…)\n" % k)
+        sys.exit(2)
+    try:
+        cfg[k] = int(v)
+    except ValueError:
+        sys.stderr.write("config set: %s=%s is not an integer\n" % (k, v))
+        sys.exit(2)
+
+
+def ival(val, fallback):
+    try:
+        return int(val)
+    except (TypeError, ValueError):
+        return fallback
+
+
+strip = ival(cfg.get("strip"), 2)
+grace = ival(cfg.get("grace"), 400)
+showdelay = ival(cfg.get("showdelay"), 0)
+anim = cfg.get("anim") or {}
+astyle = ival(anim.get("style"), 0)
+ams = ival(anim.get("ms"), 220)
+
+if not 1 <= strip <= 80:
+    sys.stderr.write("config set: strip must be 1-80 px\n")
+    sys.exit(2)
+if not 100 <= grace <= 2000:
+    sys.stderr.write("config set: grace must be 100-2000 ms\n")
+    sys.exit(2)
+if not 0 <= showdelay <= 1000:
+    sys.stderr.write("config set: showdelay must be 0-1000 ms\n")
+    sys.exit(2)
+if not 0 <= astyle <= 2:
+    sys.stderr.write("config set: anim.style must be 0 (slide), 1 (slide+fade) or 2 (fade)\n")
+    sys.exit(2)
+if not 0 <= ams <= 500:
+    sys.stderr.write("config set: anim.ms must be 0-500 ms\n")
+    sys.exit(2)
+conf.parent.mkdir(parents=True, exist_ok=True)
+conf.write_text(json.dumps(cfg, indent=2) + "\n")
+print(json.dumps(cfg))
+PY
+    else
+      echo "usage: $0 config {get|set strip=N grace=M showdelay=0-1000 anim.on=0|1 anim.style=0|1|2 anim.ms=0-500}" >&2
+      exit 1
+    fi
+    ;;
+  *)
+    echo "usage: $0 {on|off|ensure|status|toggle|hold on|off, config get|set strip=N grace=M anim.*}" >&2
+    exit 1
+    ;;
+esac

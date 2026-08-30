@@ -1,0 +1,267 @@
+#!/usr/bin/env python3
+"""Auto-hide the Omarchy bar unless the pointer is over its edge.
+
+A single long-lived process: cursor position and monitor geometry are read
+straight off Hyprland's IPC unix socket (no per-poll subprocess spawns, so
+CPU stays near zero). On a state transition it runs `omarchy toggle bar`
+through the supported CLI. Controlled by omarchy-bar-autohide-ctl
+(start/stop via a systemd --user transient unit).
+"""
+
+import json
+import os
+import socket
+import subprocess
+import sys
+import time
+
+PARENT = os.environ.get("HOME", "/home/chaz")
+SHELL_CONFIG = os.path.join(PARENT, ".config", "omarchy", "shell.json")
+OMARCHY_PATH = "/usr/share/omarchy/bin"
+
+CONF_FILE = os.path.join(PARENT, ".config", "omarchy", "bar-autohide.conf")
+HOLD_FLAG = os.path.join(PARENT, ".local", "state", "omarchy", "toggles", "bar-autohide-hold")
+DEFAULT_STRIP = int(os.environ.get("OMARCHY_BAR_STRIP", 2))      # px from the bar edge that counts as "over the bar"
+DEFAULT_GRACE = int(os.environ.get("OMARCHY_BAR_GRACE", 400))    # ms before hiding after the pointer leaves
+DEFAULT_SHOWDELAY = int(os.environ.get("OMARCHY_BAR_SHOWDELAY", 0))  # ms the pointer must rest on the edge before showing
+NEAR = int(os.environ.get("OMARCHY_BAR_NEAR", 60))               # px — poll fast near the edge so reveal feels instant
+FAST_POLL = float(os.environ.get("OMARCHY_BAR_FAST_POLL", 0.12))
+SLOW_POLL = float(os.environ.get("OMARCHY_BAR_SLOW_POLL", 0.5))
+
+ENV = dict(os.environ)
+ENV["PATH"] = f"{OMARCHY_PATH}:{os.path.dirname(os.path.realpath(__file__))}:{ENV.get('PATH', '')}"
+
+
+def socket_path():
+    sig = os.environ.get("HYPRLAND_INSTANCE_SIGNATURE")
+    runtime = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+    if sig:
+        return os.path.join(runtime, "hypr", sig, ".socket.sock")
+    return os.path.join(runtime, "hypr", str(os.getuid()), ".socket.sock")
+
+
+def hypr_request(message):
+    """Short-lived request/response to the Hyprland command socket."""
+    s = socket.socket(socket.AF_UNIX)
+    s.settimeout(3)
+    try:
+        s.connect(socket_path())
+        s.sendall(message)
+        s.shutdown(socket.SHUT_WR)
+        out = b""
+        while True:
+            chunk = s.recv(65536)
+            if not chunk:
+                break
+            out += chunk
+        return out.decode("utf-8", "replace").strip()
+    except OSError:
+        return ""
+    finally:
+        s.close()
+
+
+def cursor_pos():
+    raw = hypr_request(b"cursorpos")
+    try:
+        x, y = raw.replace(" ", "").split(",")
+        return int(x), int(y)
+    except (ValueError, AttributeError):
+        return None
+
+
+def monitors():
+    raw = hypr_request(b"j/monitors")
+    if raw in ("", "unknown request"):
+        raw = hypr_request(b"j/monitors\n")
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        return []
+    out = []
+    for m in data:
+        try:
+            out.append((int(m.get("x", 0)), int(m.get("y", 0)),
+                        int(m.get("width", 0)), int(m.get("height", 0))))
+        except (TypeError, ValueError):
+            continue
+    return out
+
+
+def _read_bar_position():
+    try:
+        with open(SHELL_CONFIG) as f:
+            cfg = json.load(f)
+        value = cfg.get("bar", {}).get("position", "top")
+        return value if value in ("top", "bottom", "left", "right") else "top"
+    except (OSError, ValueError):
+        return "top"
+
+
+def _file_mtime(path):
+    try:
+        return os.stat(path).st_mtime_ns
+    except OSError:
+        return -1
+
+
+def conf_mtime():
+    return _file_mtime(CONF_FILE)
+
+
+_cached_position = ("top", -1)
+
+
+def bar_position():
+    """Edge the bar sits on; re-reads shell.json only when it changes."""
+    global _cached_position
+    mt = _file_mtime(SHELL_CONFIG)
+    if _cached_position[1] != mt:
+        _cached_position = (_read_bar_position(), mt)
+    return _cached_position[0]
+
+
+def load_conf():
+    """Read strip (px) / grace (ms) / showdelay (ms) from the config file.
+
+    Missing or damaged file falls back to the OMARCHY_BAR_* env defaults;
+    values are clamped so the bar can always be reached and hidden again.
+    """
+    cfg = {}
+    try:
+        with open(CONF_FILE) as f:
+            cfg = json.load(f)
+    except (OSError, ValueError):
+        pass
+    try:
+        strip = int(cfg.get("strip", DEFAULT_STRIP))
+    except (TypeError, ValueError):
+        strip = DEFAULT_STRIP
+    try:
+        grace = int(cfg.get("grace", DEFAULT_GRACE))
+    except (TypeError, ValueError):
+        grace = DEFAULT_GRACE
+    try:
+        showdelay = int(cfg.get("showdelay", DEFAULT_SHOWDELAY))
+    except (TypeError, ValueError):
+        showdelay = DEFAULT_SHOWDELAY
+    return max(strip, 1), max(grace, 50), max(showdelay, 0)
+
+
+def edge_state(px, py, edge, monitor_list, strip):
+    """Pointer state relative to the bar edge in one pass over the monitors.
+
+    Returns (over_the_edge, near_the_edge); a single loop covers both since
+    the near/over thresholds use the very same pointer-to-edge distance.
+    """
+    over = False
+    near = False
+    for x, y, w, h in monitor_list:
+        if not (x <= px < x + w and y <= py < y + h):
+            continue
+        if edge == "top":
+            d = py - y
+        elif edge == "bottom":
+            d = (y + h - 1) - py
+        elif edge == "left":
+            d = px - x
+        else:
+            d = (x + w - 1) - px
+        if 0 <= d <= strip:
+            over = True
+        if 0 <= d <= NEAR:
+            near = True
+        if over and near:
+            break
+    return over, near
+
+
+def toggle_bar(cmd):
+    """cmd: "on" → show the bar (remove bar-off), "off" → hide it."""
+    action = "off" if cmd == "show" else "on"
+    try:
+        subprocess.run(["omarchy", "toggle", "bar", action],
+                       env=ENV, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return True
+    except OSError:
+        return False
+
+
+def main():
+    edge = bar_position()
+    mons = monitors()
+    strip, grace_ms, showdelay_ms = load_conf()
+    grace = grace_ms / 1000.0
+    showdelay = showdelay_ms / 1000.0
+    last_conf = 0.0
+    last_conf_mtime = conf_mtime()
+    last_mons_refresh = 0.0
+    shown = True
+    left_at = 0.0
+    show_at = 0.0
+
+    while True:
+        now = time.monotonic()
+
+        if now - last_conf > 1.0:
+            mt = conf_mtime()
+            if mt != last_conf_mtime:
+                strip, grace_ms, showdelay_ms = load_conf()
+                grace = grace_ms / 1000.0
+                showdelay = showdelay_ms / 1000.0
+                last_conf_mtime = mt
+            last_conf = now
+
+        if now - last_mons_refresh > 5:
+            fresh = monitors()
+            mons = fresh or mons
+            edge = bar_position()
+            last_mons_refresh = now
+
+        # "Sticky hold": while the widget reports the pointer over the bar or
+        # the menu open, the bar must stay. Force it visible and never start
+        # the hide countdown; no cursor polling is needed in this state.
+        if os.path.exists(HOLD_FLAG):
+            left_at = 0.0
+            show_at = 0.0
+            near = False
+            if not shown:
+                if toggle_bar("show"):
+                    shown = True
+        else:
+            pos = cursor_pos()
+            if pos:
+                px, py = pos
+                over, near = edge_state(px, py, edge, mons, strip)
+                if over:
+                    left_at = 0.0
+                    if not shown:
+                        if showdelay <= 0.0:
+                            if toggle_bar("show"):
+                                shown = True
+                        elif show_at == 0.0:
+                            show_at = now
+                        elif now - show_at >= showdelay:
+                            if toggle_bar("show"):
+                                shown = True
+                            show_at = 0.0
+                else:
+                    show_at = 0.0
+                    if shown:
+                        if left_at == 0.0:
+                            left_at = now
+                        elif now - left_at >= grace:
+                            if toggle_bar("hide"):
+                                shown = False
+                            left_at = 0.0
+            else:
+                near = False
+
+        time.sleep(FAST_POLL if near else SLOW_POLL)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        sys.exit(0)

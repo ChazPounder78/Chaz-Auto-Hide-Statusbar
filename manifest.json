@@ -1,0 +1,21 @@
+{
+  "schemaVersion": 1,
+  "id": "chaz.bar-autohide",
+  "name": "Auto-Hide Status Bar",
+  "version": "0.1.0",
+  "author": "ChazPounder78",
+  "license": "MIT",
+  "description": "Auto-hide the Omarchy status bar unless the pointer is over its edge. A bar icon toggles it and opens a menu with on/off, edge sensitivity, hide/show delay sliders and an optional animated hide/show.",
+  "kinds": ["bar-widget"],
+  "entryPoints": {
+    "barWidget": "BarWidget.qml"
+  },
+  "barWidget": {
+    "displayName": "Auto-Hide Status Bar",
+    "description": "Gömmer statusraden tills musen pekar mot barens kant.",
+    "category": "System",
+    "aliases": ["autohide", "bar-autohide", "hide-bar"],
+    "allowMultiple": false,
+    "defaultSection": "right"
+  }
+}
